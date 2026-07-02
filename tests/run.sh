@@ -162,6 +162,40 @@ assert_contains "help usage" "$(run -h)" "Usage: xcat"
 # unknown option
 run --bogus 2>/dev/null; assert_rc "unknown long option rc" 2 $?
 
+# --- self-update (hermetic: a file:// "remote", no network) ------------------
+extract_ver() { grep -m1 '^VERSION=' "$1" | sed -e 's/^VERSION=//' -e 's/"//g'; }
+
+if command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; then
+  # A fake newer remote, and a throwaway installed copy to update in place.
+  REMOTE="$WORK/remote-xcat"
+  sed 's/^VERSION="1.0.0"/VERSION="9.9.9"/' "$XCAT" > "$REMOTE"
+  INST="$WORK/inst/xcat"; mkdir -p "$WORK/inst"; cp "$XCAT" "$INST"; chmod +x "$INST"
+
+  # --check-update reports the newer version and does NOT modify the file
+  out=$(XCAT_UPDATE_URL="file://$REMOTE" "$INST" --check-update 2>&1); rc=$?
+  assert_rc "check-update rc" 0 $rc
+  assert_contains "check-update reports newer" "$out" "9.9.9"
+  assert_contains "check-update says available" "$out" "update available"
+  assert_eq "check-update leaves file" "1.0.0" "$(extract_ver "$INST")"
+
+  # --update installs the new version in place and keeps it executable
+  out=$(XCAT_UPDATE_URL="file://$REMOTE" "$INST" --update 2>&1); rc=$?
+  assert_rc "update rc" 0 $rc
+  assert_eq "update replaced version" "9.9.9" "$(extract_ver "$INST")"
+  if [ -x "$INST" ]; then ok "update preserves +x"; else bad "update preserves +x"; fi
+
+  # the source-of-truth script under test is never touched
+  assert_eq "repo xcat untouched" "1.0.0" "$(extract_ver "$XCAT")"
+
+  # --update is a no-op when the remote is not newer
+  SAME="$WORK/same-xcat"; cp "$INST" "$SAME"   # both are 9.9.9 now
+  out=$(XCAT_UPDATE_URL="file://$SAME" "$INST" --update 2>&1); rc=$?
+  assert_rc "update up-to-date rc" 0 $rc
+  assert_contains "update up-to-date msg" "$out" "already up to date"
+else
+  note "skipping self-update tests (no curl/wget)"
+fi
+
 # ============================================================================
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

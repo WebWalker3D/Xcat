@@ -36,6 +36,8 @@ It’s made for those “show me the exact lines you’re talking about” momen
   - `--tee` — print and copy simultaneously  
   - `--backend=NAME` — override autodetection  
   - `--list-backends` — show available backends  
+  - `--check-update` — check GitHub for a newer version  
+  - `--update` — pull the latest xcat and replace this file in place  
   - `--quiet` / `--verbose` — control output  
   - `--version` — print version info  
 - 🛡️ **Safety features**:
@@ -113,6 +115,8 @@ xcat [OPTIONS] [FILE]
 | `--install`         | Allow xcat to install a backend if none is found (runs `sudo`)|
 | `--backend=NAME`    | Force backend (`xclip`, `wl-copy`, `pbcopy`, `clip.exe`)     |
 | `--types=ext1,ext2` | Limit directory mode to specific file types                  |
+| `--check-update`    | Check GitHub for a newer version and report (no changes)      |
+| `--update`          | Download the latest xcat and replace this file in place       |
 | `--list-backends`   | Show available clipboard backends and exit                   |
 | `-q`, `--quiet`     | Suppress non-error output                                    |
 | `-v`, `--verbose`   | Show backend and diagnostic info                             |
@@ -250,6 +254,39 @@ Each successful copy displays:
 * Directory mode + `--types` is handy for aggregating config files.
 * Combine with `fzf` or `bat` for interactive snippet sharing.
 * Designed to be portable, predictable, and copy-ready anywhere.
+
+---
+
+## 🔄 Staying up to date
+
+`xcat` can update itself from GitHub:
+
+```bash
+xcat --check-update   # report whether a newer version exists (makes no changes)
+xcat --update         # download the latest xcat and replace this file in place
+```
+
+`--update` preserves the executable bit and does an atomic replace. If the
+installed file lives in a root-owned location (e.g. `/usr/local/bin`), it
+re-runs the final move with `sudo`, prompting for your password.
+
+In addition, a **passive check** runs automatically at most once every 24 hours,
+but only on an interactive terminal, and only ever prints a one-line notice when
+a newer version is available:
+
+```
+xcat: a newer version (1.1.0) is available — run 'xcat --update' (current: 1.0.0).
+```
+
+It never blocks, never runs in scripts/pipes (stderr must be a TTY), and fails
+silently when offline. Disable it entirely with:
+
+```bash
+export XCAT_NO_UPDATE_CHECK=1
+```
+
+Detection is by the `VERSION` string, so the passive notice only fires on
+tagged releases. Point updates at a fork or mirror with `XCAT_UPDATE_URL`.
 
 ---
 

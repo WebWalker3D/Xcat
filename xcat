@@ -18,6 +18,7 @@
 #    • Copy to clipboard from a file, multiple files, stdin, or a directory
 #    • Select line ranges via -s/-e or -L START:END (single file / stdin)
 #    • Automatically detect a clipboard backend (opt-in install via --install)
+#    • Self-update from GitHub (--check-update / --update)
 #    • Safely handle stdin with a temporary buffer
 #    • Binary-safe guard: refuses or skips non-text data
 #    • Optional preview, verification, compression, and checksum output
@@ -48,6 +49,10 @@ set -euo pipefail
 
 VERSION="1.0.0"
 
+# Where 'xcat --update' / '--check-update' fetch the canonical script from.
+# Override with XCAT_UPDATE_URL (useful for forks or testing).
+RAW_URL="${XCAT_UPDATE_URL:-https://raw.githubusercontent.com/WebWalker3D/Xcat/main/xcat}"
+
 # --- globals / flags --------------------------------------------------------
 
 start_line=""
@@ -62,6 +67,8 @@ TEE_MODE=0
 LIST_BACKENDS_ONLY=0
 VERSION_ONLY=0
 AUTO_INSTALL=0
+DO_UPDATE=0
+DO_CHECK_UPDATE=0
 
 BACKEND_OVERRIDE=""
 TYPE_FILTER=()
@@ -78,6 +85,159 @@ LINES_COPIED=""
 # --- helpers ---------------------------------------------------------------
 
 have() { command -v "$1" >/dev/null 2>&1; }
+
+# --- self-update helpers ---------------------------------------------------
+
+# fetch URL -> stdout. Returns non-zero if no downloader or the fetch fails.
+fetch() {
+  if have curl; then curl -fsSL "$1"
+  elif have wget; then wget -qO- "$1"
+  else return 127
+  fi
+}
+
+# Absolute path to this script, following symlinks.
+resolve_self() {
+  local src="${BASH_SOURCE[0]}" dir
+  while [ -h "$src" ]; do
+    dir=$(cd -P "$(dirname "$src")" >/dev/null 2>&1 && pwd) || return 1
+    src=$(readlink "$src")
+    case "$src" in /*) ;; *) src="$dir/$src" ;; esac
+  done
+  dir=$(cd -P "$(dirname "$src")" >/dev/null 2>&1 && pwd) || return 1
+  printf '%s/%s\n' "$dir" "$(basename "$src")"
+}
+
+# version_gt A B -> 0 if A is strictly newer than B (semantic version order).
+version_gt() {
+  [ "$1" = "$2" ] && return 1
+  local hi
+  hi=$(printf '%s\n%s\n' "$1" "$2" | sort -V 2>/dev/null | tail -n1) || return 1
+  [ "$hi" = "$1" ]
+}
+
+# Pull VERSION="x" out of a downloaded xcat.
+extract_version() {
+  grep -m1 '^VERSION=' "$1" 2>/dev/null | sed -e 's/^VERSION=//' -e 's/"//g'
+}
+
+# Download the remote script and confirm it actually looks like xcat.
+# On success, echoes the temp path (caller removes it); on failure, returns 1.
+download_remote() {
+  local tmp
+  tmp=$(mktemp "${TMPDIR:-/tmp}/xcat.update.XXXXXX") || return 1
+  if ! fetch "$RAW_URL" > "$tmp" 2>/dev/null; then
+    rm -f "$tmp"; return 1
+  fi
+  if ! head -n1 "$tmp" | grep -q '^#!' || ! grep -q '^VERSION=' "$tmp"; then
+    rm -f "$tmp"; return 1
+  fi
+  printf '%s\n' "$tmp"
+}
+
+# Explicit `--check-update`: always reports, exits 0 even when up to date.
+check_update_report() {
+  if ! have curl && ! have wget; then
+    echo "xcat: need curl or wget to check for updates." >&2
+    return 1
+  fi
+  local tmp remote_ver
+  if ! tmp=$(download_remote); then
+    echo "xcat: could not reach the update source ($RAW_URL)." >&2
+    return 1
+  fi
+  remote_ver=$(extract_version "$tmp")
+  rm -f "$tmp"
+  if [ -z "$remote_ver" ]; then
+    echo "xcat: could not determine the latest version." >&2
+    return 1
+  fi
+  if version_gt "$remote_ver" "$VERSION"; then
+    echo "xcat: update available: $VERSION -> $remote_ver (run 'xcat --update')."
+  else
+    echo "xcat: up to date (version $VERSION)."
+  fi
+  return 0
+}
+
+# `--update`: fetch latest and replace this file in place, preserving mode.
+do_update() {
+  if ! have curl && ! have wget; then
+    echo "xcat: need curl or wget to update." >&2
+    return 1
+  fi
+  local self
+  if ! self=$(resolve_self); then
+    echo "xcat: cannot locate this script's path to update it." >&2
+    return 1
+  fi
+  local tmp remote_ver
+  if ! tmp=$(download_remote); then
+    echo "xcat: update download failed or returned an unexpected file." >&2
+    return 1
+  fi
+  remote_ver=$(extract_version "$tmp")
+  if [ -n "$remote_ver" ] && ! version_gt "$remote_ver" "$VERSION"; then
+    [ "$QUIET" -eq 0 ] && echo "xcat: already up to date (version $VERSION)."
+    rm -f "$tmp"
+    return 0
+  fi
+
+  # Preserve the current file's mode (keeps +x); fall back to 0755.
+  chmod --reference="$self" "$tmp" 2>/dev/null || chmod 0755 "$tmp"
+
+  if [ -w "$self" ] && [ -w "$(dirname "$self")" ]; then
+    if ! mv -f "$tmp" "$self"; then
+      echo "xcat: failed to install the update to $self." >&2
+      rm -f "$tmp"; return 1
+    fi
+  elif have sudo; then
+    [ "$QUIET" -eq 0 ] && echo "xcat: $self is not writable; installing with sudo..." >&2
+    if ! sudo mv -f "$tmp" "$self"; then
+      echo "xcat: sudo install to $self failed." >&2
+      rm -f "$tmp"; return 1
+    fi
+  else
+    echo "xcat: $self is not writable and sudo is unavailable." >&2
+    echo "      Install manually: mv '$tmp' '$self' && chmod +x '$self'" >&2
+    return 1
+  fi
+
+  echo "xcat: updated $VERSION -> ${remote_ver:-unknown}."
+  return 0
+}
+
+# Passive, throttled check run after a normal copy. Silent unless a newer
+# version exists; never slows scripts (terminal-only) and fails quietly.
+maybe_check_update() {
+  [ "${XCAT_NO_UPDATE_CHECK:-0}" = "1" ] && return 0
+  [ "$QUIET" -eq 1 ] && return 0
+  [ -t 2 ] || return 0                       # only nag on an interactive terminal
+  have curl || have wget || return 0
+
+  local cache_dir stamp now last remote_ver
+  cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/xcat"
+  stamp="$cache_dir/update-check"
+  now=$(date +%s 2>/dev/null) || return 0
+
+  if [ -f "$stamp" ]; then
+    last=$(head -n1 "$stamp" 2>/dev/null)
+    case "$last" in ''|*[!0-9]*) last=0 ;; esac
+    [ $(( now - last )) -lt 86400 ] && return 0
+  fi
+
+  mkdir -p "$cache_dir" 2>/dev/null || true
+  # Stamp the attempt up front so an offline run doesn't retry every invocation.
+  printf '%s\n' "$now" > "$stamp" 2>/dev/null || true
+
+  remote_ver=$(fetch "$RAW_URL" 2>/dev/null | extract_version /dev/stdin) || return 0
+  [ -n "$remote_ver" ] || return 0
+
+  if version_gt "$remote_ver" "$VERSION"; then
+    echo "xcat: a newer version ($remote_ver) is available — run 'xcat --update' (current: $VERSION)." >&2
+  fi
+  return 0
+}
 
 detect_pkg_mgr() {
   for pm in apt-get dnf yum pacman zypper brew; do
@@ -134,6 +294,10 @@ Options:
       --tee        Print payload to stdout as well as copy to clipboard
       --install    Allow xcat to install a clipboard backend if none is found
                     (runs sudo and your system package manager)
+      --check-update
+                    Check GitHub for a newer version and report (no changes made)
+      --update     Download the latest xcat from GitHub and replace this file
+                    in place (uses sudo if needed; preserves the +x bit)
       --backend=NAME
                     Force backend: xclip | wl-copy | pbcopy | clip.exe
       --types=EXTS Limit directory mode to given extensions (comma-separated, e.g. conf,service,txt)
@@ -142,6 +306,10 @@ Options:
   -h, --help       Show this help and exit
 
 If FILE is omitted (or is "-"), xcat reads from stdin.
+
+Self-update: 'xcat --check-update' reports whether a newer release exists;
+'xcat --update' installs it. A passive check also runs at most once a day on an
+interactive terminal (disable with XCAT_NO_UPDATE_CHECK=1).
 
 Line ranges (-s/-e/-L) apply only to a single file or stdin; they cannot be
 combined with a directory or multiple files.
@@ -489,6 +657,8 @@ while getopts ":s:e:L:hqvpV-:" opt; do
         compress) COMPRESS=1 ;;
         tee) TEE_MODE=1 ;;
         install) AUTO_INSTALL=1 ;;
+        update) DO_UPDATE=1 ;;
+        check-update) DO_CHECK_UPDATE=1 ;;
         backend=*)
           BACKEND_OVERRIDE="${OPTARG#backend=}"
           ;;
@@ -535,6 +705,16 @@ unset _arg
 if [ "$VERSION_ONLY" -eq 1 ]; then
   version
   exit 0
+fi
+
+if [ "$DO_CHECK_UPDATE" -eq 1 ]; then
+  check_update_report
+  exit $?
+fi
+
+if [ "$DO_UPDATE" -eq 1 ]; then
+  do_update
+  exit $?
 fi
 
 if [ "$LIST_BACKENDS_ONLY" -eq 1 ]; then
@@ -742,4 +922,7 @@ if [ "$QUIET" -eq 0 ]; then
   [ -n "$SHA" ] && msg="${msg} [sha1:${SHA}]"
   echo "$msg."
 fi
+
+# Passive, throttled "update available" notice (terminal-only, at most daily).
+maybe_check_update
 
