@@ -47,7 +47,7 @@
 
 set -euo pipefail
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 
 # Where 'xcat --update' / '--check-update' fetch the canonical script from.
 # Override with XCAT_UPDATE_URL (useful for forks or testing).

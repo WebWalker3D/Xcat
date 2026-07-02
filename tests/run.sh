@@ -156,7 +156,8 @@ assert_rc "reject option after file rc" 2 $rc
 assert_contains "reject option after file msg" "$out" "options must come before"
 
 # version / help
-assert_contains "version string" "$(run -V)" "xcat 1.0.0"
+XCAT_VERSION=$(grep -m1 '^VERSION=' "$XCAT" | sed -e 's/^VERSION=//' -e 's/"//g')
+assert_contains "version string" "$(run -V)" "xcat $XCAT_VERSION"
 assert_contains "help usage" "$(run -h)" "Usage: xcat"
 
 # unknown option
@@ -168,7 +169,7 @@ extract_ver() { grep -m1 '^VERSION=' "$1" | sed -e 's/^VERSION=//' -e 's/"//g'; 
 if command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; then
   # A fake newer remote, and a throwaway installed copy to update in place.
   REMOTE="$WORK/remote-xcat"
-  sed 's/^VERSION="1.0.0"/VERSION="9.9.9"/' "$XCAT" > "$REMOTE"
+  sed 's/^VERSION=.*/VERSION="9.9.9"/' "$XCAT" > "$REMOTE"
   INST="$WORK/inst/xcat"; mkdir -p "$WORK/inst"; cp "$XCAT" "$INST"; chmod +x "$INST"
 
   # --check-update reports the newer version and does NOT modify the file
@@ -176,7 +177,7 @@ if command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; then
   assert_rc "check-update rc" 0 $rc
   assert_contains "check-update reports newer" "$out" "9.9.9"
   assert_contains "check-update says available" "$out" "update available"
-  assert_eq "check-update leaves file" "1.0.0" "$(extract_ver "$INST")"
+  assert_eq "check-update leaves file" "$XCAT_VERSION" "$(extract_ver "$INST")"
 
   # --update installs the new version in place and keeps it executable
   out=$(XCAT_UPDATE_URL="file://$REMOTE" "$INST" --update 2>&1); rc=$?
@@ -185,7 +186,7 @@ if command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; then
   if [ -x "$INST" ]; then ok "update preserves +x"; else bad "update preserves +x"; fi
 
   # the source-of-truth script under test is never touched
-  assert_eq "repo xcat untouched" "1.0.0" "$(extract_ver "$XCAT")"
+  assert_eq "repo xcat untouched" "$XCAT_VERSION" "$(extract_ver "$XCAT")"
 
   # --update is a no-op when the remote is not newer
   SAME="$WORK/same-xcat"; cp "$INST" "$SAME"   # both are 9.9.9 now
