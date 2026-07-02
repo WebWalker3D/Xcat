@@ -10,7 +10,8 @@ It’s made for those “show me the exact lines you’re talking about” momen
 
 - 📋 **Copy to clipboard** from:
   - A file  
-  - Standard input (pipes)  
+  - Several files at once (each prefixed with its path)  
+  - Standard input (pipes) — omit the argument or pass `-`  
   - All regular files in a directory (non-recursive)
 - 🔢 **Optional line ranges**:
   - `-s START` / `-e END` (1-based, inclusive)  
@@ -20,8 +21,9 @@ It’s made for those “show me the exact lines you’re talking about” momen
   - `wl-copy` / `wl-clipboard` (Wayland)
   - `pbcopy` (macOS)
   - `clip.exe` (WSL)
-- 📦 **Auto-install** clipboard tools where possible using:
+- 📦 **Optional install** of clipboard tools with `--install` using:
   - `apt-get`, `dnf`, `yum`, `pacman`, `zypper`, or `brew`
+  - (opt-in only — xcat never runs `sudo` unless you ask it to)
 - 🧱 **Directory mode**:
   - Non-recursive  
   - Concatenates all regular text files  
@@ -55,8 +57,9 @@ It’s made for those “show me the exact lines you’re talking about” momen
   - **macOS:** `pbcopy`
   - **WSL:** `clip.exe`
 
-If none are available, `xcat` will attempt to install `xclip` or `wl-clipboard` automatically using your system package manager.  
-If installation fails, it will print manual instructions.
+If none are available, `xcat` prints manual install instructions. Pass
+`--install` to let it install `xclip` or `wl-clipboard` for you via your system
+package manager (this runs `sudo`).
 
 ---
 
@@ -107,6 +110,7 @@ xcat [OPTIONS] [FILE]
 | `--verify`          | Print first 10 lines of clipboard after copying              |
 | `--compress`        | gzip + base64 encode payload before copying                  |
 | `--tee`             | Print output to stdout and clipboard simultaneously          |
+| `--install`         | Allow xcat to install a backend if none is found (runs `sudo`)|
 | `--backend=NAME`    | Force backend (`xclip`, `wl-copy`, `pbcopy`, `clip.exe`)     |
 | `--types=ext1,ext2` | Limit directory mode to specific file types                  |
 | `--list-backends`   | Show available clipboard backends and exit                   |
@@ -115,7 +119,9 @@ xcat [OPTIONS] [FILE]
 | `-V`, `--version`   | Print version info and exit                                  |
 | `-h`, `--help`      | Show usage help and exit                                     |
 
-Numeric options are validated; `START` and `END` must be positive integers, and `END` cannot be less than `START`.
+Numeric options are validated; `START` and `END` must be positive integers (≥ 1), and `END` cannot be less than `START`.
+
+> **Note:** options must come *before* the file argument(s) — `xcat --verify file`, not `xcat file --verify`. Line ranges apply only to a single file or stdin, not to directories or multiple files.
 
 ---
 
@@ -125,6 +131,12 @@ Numeric options are validated; `START` and `END` must be positive integers, and 
 
 ```bash
 xcat ~/.bashrc
+```
+
+### Copy several files at once
+
+```bash
+xcat main.c util.c util.h    # each section prefixed with its path
 ```
 
 ### Copy specific line ranges
@@ -195,16 +207,18 @@ On first run, `xcat` tries the following in order:
 3. `pbcopy`
 4. `clip.exe`
 
-If none are available:
+If none are available, `xcat` prints clear manual install instructions and exits.
+
+If you pass `--install`, it will instead try to install a backend for you:
 
 * Detects **Wayland** vs **X11**
-* Attempts to install the matching tool via your package manager:
+* Installs the matching tool via your package manager (runs `sudo`):
 
   * `wl-clipboard` (for Wayland)
   * `xclip` (for X11)
 * Supported managers: `apt-get`, `dnf`, `yum`, `pacman`, `zypper`, `brew`
 
-If all fail, `xcat` prints clear manual install instructions.
+Without `--install`, `xcat` never runs `sudo` or touches your package manager.
 
 ---
 
@@ -236,6 +250,25 @@ Each successful copy displays:
 * Directory mode + `--types` is handy for aggregating config files.
 * Combine with `fzf` or `bat` for interactive snippet sharing.
 * Designed to be portable, predictable, and copy-ready anywhere.
+
+---
+
+## 🧪 Testing & Development
+
+The test suite is hermetic — it stubs a fake clipboard backend on `PATH`, so it
+needs no display or real clipboard:
+
+```bash
+./tests/run.sh
+```
+
+Static analysis:
+
+```bash
+shellcheck -S warning xcat tests/run.sh
+```
+
+Both run automatically in CI (see `.github/workflows/ci.yml`).
 
 ---
 

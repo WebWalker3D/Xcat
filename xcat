@@ -15,9 +15,9 @@
 #    or clip.exe) on most Linux and BSD systems.
 #
 #  Key Features:
-#    • Copy to clipboard from a file, stdin, or directory (non-recursive)
-#    • Select line ranges via -s/-e or -L START:END
-#    • Automatically detect and install a clipboard backend
+#    • Copy to clipboard from a file, multiple files, stdin, or a directory
+#    • Select line ranges via -s/-e or -L START:END (single file / stdin)
+#    • Automatically detect a clipboard backend (opt-in install via --install)
 #    • Safely handle stdin with a temporary buffer
 #    • Binary-safe guard: refuses or skips non-text data
 #    • Optional preview, verification, compression, and checksum output
@@ -46,7 +46,7 @@
 
 set -euo pipefail
 
-VERSION="1.0.0-dev"
+VERSION="1.0.0"
 
 # --- globals / flags --------------------------------------------------------
 
@@ -61,6 +61,7 @@ COMPRESS=0
 TEE_MODE=0
 LIST_BACKENDS_ONLY=0
 VERSION_ONLY=0
+AUTO_INSTALL=0
 
 BACKEND_OVERRIDE=""
 TYPE_FILTER=()
@@ -116,9 +117,9 @@ try_install() {
 
 usage() {
   cat <<'EOF'
-Usage: xcat [OPTIONS] [FILE]
+Usage: xcat [OPTIONS] [FILE...]
 
-Copy file (or stdin) to clipboard. Optionally restrict to a line range.
+Copy file(s) or stdin to clipboard. Optionally restrict to a line range.
 
 Options:
   -s START         1-based start line (inclusive)
@@ -131,6 +132,8 @@ Options:
       --verify     Read back from clipboard (if supported) and show a short preview
       --compress   gzip + base64-encode payload before copying
       --tee        Print payload to stdout as well as copy to clipboard
+      --install    Allow xcat to install a clipboard backend if none is found
+                    (runs sudo and your system package manager)
       --backend=NAME
                     Force backend: xclip | wl-copy | pbcopy | clip.exe
       --types=EXTS Limit directory mode to given extensions (comma-separated, e.g. conf,service,txt)
@@ -138,19 +141,24 @@ Options:
                     Show available clipboard backends and exit
   -h, --help       Show this help and exit
 
-If FILE is omitted, xcat reads from stdin.
+If FILE is omitted (or is "-"), xcat reads from stdin.
 
-If FILE is a directory, xcat will:
-  • Concatenate all regular *text* files in that directory (non-recursively),
-  • Optionally filter by extension via --types,
+Line ranges (-s/-e/-L) apply only to a single file or stdin; they cannot be
+combined with a directory or multiple files.
+
+If FILE is a directory (or you pass several paths), xcat will:
+  • Concatenate all regular *text* files (directories are non-recursive),
+  • Optionally filter by extension via --types (directory mode only),
   • Prefix each file’s content with its full path,
   • Send the combined output to your clipboard.
 
 Examples:
   xcat file.txt                       # whole file
+  xcat a.txt b.txt c.txt              # several files, each path-prefixed
   xcat -s 10 -e 30 file.txt           # lines 10..30
   xcat -L 15: file.txt                # lines 15..end
   grep ERROR app.log | xcat -L :50    # first 50 lines of piped input
+  cat file | xcat -                   # explicit stdin
   xcat /etc/apache2/sites-available/  # all text files in that directory
 
 EOF
@@ -164,9 +172,12 @@ is_uint() { [[ "$1" =~ ^[0-9]+$ ]]; }
 
 is_text_file() {
   # Returns 0 if the file *looks* like text, non-zero if binary or unreadable.
+  # An empty file is considered text (there is nothing binary in it).
   local f=$1
   [ -r "$f" ] || return 1
-  LC_ALL=C grep -Iq . "$f"
+  [ -s "$f" ] || return 0
+  # grep -I flags a file as binary if it contains a NUL byte.
+  LC_ALL=C grep -Iq '' "$f"
 }
 
 normalize_types() {
@@ -290,6 +301,12 @@ resolve_clip_cmd() {
     return 0
   fi
 
+  # Nothing installed. Only try to install a backend when explicitly asked,
+  # since installation runs sudo and mutates the system.
+  if [ "$AUTO_INSTALL" -eq 0 ]; then
+    return 1
+  fi
+
   # Try to infer environment and install
   if [ -n "${WAYLAND_DISPLAY-}" ]; then
     if try_install wl-clipboard && have wl-copy; then
@@ -370,7 +387,7 @@ dir_to_stream() {
   shopt -u nullglob
 
   local files=()
-  for f in "${entries[@]}"; do
+  for f in ${entries[@]+"${entries[@]}"}; do
     [ -f "$f" ] && files+=( "$f" )
   done
 
@@ -402,9 +419,8 @@ dir_to_stream() {
 }
 
 preview_payload() {
+  # --preview is an explicit request, so it is not silenced by --quiet.
   local file="$1"
-  [ "$QUIET" -eq 1 ] && return 0
-
   echo "──── preview ─────────────────────────────────────────────"
   if have bat; then
     bat --paging=never "$file"
@@ -417,8 +433,8 @@ preview_payload() {
 }
 
 verify_clipboard() {
+  # --verify is an explicit request, so it is not silenced by --quiet.
   [ "$VERIFY" -eq 1 ] || return 0
-  [ "$QUIET" -eq 1 ] && return 0
 
   if [ "${#CLIP_READ_CMD[@]}" -eq 0 ]; then
     echo "xcat: verification not supported for backend '$DETECTED_BACKEND'." >&2
@@ -472,6 +488,7 @@ while getopts ":s:e:L:hqvpV-:" opt; do
         verify) VERIFY=1 ;;
         compress) COMPRESS=1 ;;
         tee) TEE_MODE=1 ;;
+        install) AUTO_INSTALL=1 ;;
         backend=*)
           BACKEND_OVERRIDE="${OPTARG#backend=}"
           ;;
@@ -502,6 +519,18 @@ while getopts ":s:e:L:hqvpV-:" opt; do
 done
 shift $((OPTIND-1))
 
+# getopts stops at the first non-option, so any remaining "-x"/"--x" argument is
+# an option placed after a file. Catch it with a clear message instead of later
+# failing with a confusing "file not found: --verify".
+for _arg in ${@+"$@"}; do
+  if [ "$_arg" != "-" ] && [ "${_arg#-}" != "$_arg" ]; then
+    echo "xcat: options must come before file arguments (saw '$_arg' after a path)." >&2
+    echo "      e.g. 'xcat --verify FILE', not 'xcat FILE --verify'." >&2
+    exit 2
+  fi
+done
+unset _arg
+
 # Handle simple modes
 if [ "$VERSION_ONLY" -eq 1 ]; then
   version
@@ -513,12 +542,12 @@ if [ "$LIST_BACKENDS_ONLY" -eq 1 ]; then
   exit 0
 fi
 
-# Validate numeric inputs if present
-if [ -n "$start_line" ] && ! is_uint "$start_line"; then
-  echo "xcat: START must be a positive integer." >&2; exit 2
+# Validate numeric inputs if present. Lines are 1-based, so 0 is invalid.
+if [ -n "$start_line" ] && { ! is_uint "$start_line" || [ "$start_line" -lt 1 ]; }; then
+  echo "xcat: START must be a positive integer (>= 1)." >&2; exit 2
 fi
-if [ -n "$end_line" ] && ! is_uint "$end_line"; then
-  echo "xcat: END must be a positive integer." >&2; exit 2
+if [ -n "$end_line" ] && { ! is_uint "$end_line" || [ "$end_line" -lt 1 ]; }; then
+  echo "xcat: END must be a positive integer (>= 1)." >&2; exit 2
 fi
 if [ -n "$start_line" ] && [ -n "$end_line" ] && [ "$end_line" -lt "$start_line" ]; then
   echo "xcat: END ($end_line) is less than START ($start_line)." >&2; exit 2
@@ -528,9 +557,10 @@ fi
 
 if ! resolve_clip_cmd; then
   cat >&2 <<'EOF'
-xcat: could not find or install a compatible clipboard tool.
+xcat: no compatible clipboard tool found.
 Tried: xclip (X11), wl-copy (Wayland), pbcopy (macOS), clip.exe (WSL).
-Please install one of them and re-run.
+Install one of them and re-run, or pass --install to let xcat install one
+for you (this runs sudo and your package manager).
   - Debian/Ubuntu:  sudo apt-get install xclip    # or wl-clipboard on Wayland
   - Fedora:         sudo dnf install xclip
   - Arch:           sudo pacman -S xclip
@@ -546,7 +576,11 @@ RAW_FILE=$(mktemp "${TMPDIR:-/tmp}/xcat.raw.XXXXXX")
 PAYLOAD_FILE=$(mktemp "${TMPDIR:-/tmp}/xcat.payload.XXXXXX")
 trap 'rm -f "$RAW_FILE" "$PAYLOAD_FILE"' EXIT
 
-if [ $# -eq 0 ]; then
+RANGE_SET=0
+if [ -n "$start_line" ] || [ -n "$end_line" ]; then RANGE_SET=1; fi
+
+if [ $# -eq 0 ] || { [ $# -eq 1 ] && [ "$1" = "-" ]; }; then
+  # No path, or an explicit "-", means read stdin.
   INPUT_KIND="stdin"
   INPUT_SOURCE=""
 
@@ -557,49 +591,92 @@ if [ $# -eq 0 ]; then
     echo "xcat: refusing to operate on non-text stdin." >&2
     exit 1
   fi
+elif [ $# -eq 1 ] && [ -d "$1" ]; then
+  INPUT_KIND="dir"
+  INPUT_SOURCE="$1"
+  if [ "$RANGE_SET" -eq 1 ]; then
+    echo "xcat: line ranges (-s/-e/-L) cannot be used with a directory." >&2
+    exit 2
+  fi
+  if ! dir_to_stream "$1" > "$RAW_FILE"; then
+    exit 1
+  fi
+elif [ $# -eq 1 ]; then
+  INPUT_KIND="file"
+  INPUT_SOURCE="$1"
+  if [ ! -e "$1" ]; then
+    echo "xcat: file not found: $1" >&2
+    exit 1
+  fi
+  if [ ! -f "$1" ]; then
+    echo "xcat: not a regular file: $1" >&2
+    exit 1
+  fi
+  if ! is_text_file "$1"; then
+    echo "xcat: refusing to operate on non-text file: $1" >&2
+    exit 1
+  fi
+  cat -- "$1" > "$RAW_FILE"
 else
-  path="$1"
-  INPUT_SOURCE="$path"
-
-  if [ -d "$path" ]; then
-    INPUT_KIND="dir"
-    if ! dir_to_stream "$path" > "$RAW_FILE"; then
+  # Multiple arguments: concatenate each source, prefixing it with its path
+  # (like directory mode). Line ranges are ambiguous across sources.
+  INPUT_KIND="multi"
+  INPUT_SOURCE="$# files"
+  if [ "$RANGE_SET" -eq 1 ]; then
+    echo "xcat: line ranges (-s/-e/-L) cannot be used with multiple inputs." >&2
+    exit 2
+  fi
+  : > "$RAW_FILE"
+  any=0
+  for path in "$@"; do
+    if [ -d "$path" ]; then
+      if dir_to_stream "$path" >> "$RAW_FILE"; then any=1; fi
+      continue
+    fi
+    if [ ! -e "$path" ]; then
+      echo "xcat: file not found: $path" >&2
       exit 1
     fi
-  else
-    INPUT_KIND="file"
     if [ ! -f "$path" ]; then
-      echo "xcat: file not found: $path" >&2
+      echo "xcat: not a regular file: $path" >&2
       exit 1
     fi
     if ! is_text_file "$path"; then
       echo "xcat: refusing to operate on non-text file: $path" >&2
       exit 1
     fi
-    cat -- "$path" > "$RAW_FILE"
+    printf '%s\n' "$path" >> "$RAW_FILE"
+    cat -- "$path" >> "$RAW_FILE"
+    printf '\n' >> "$RAW_FILE"
+    any=1
+  done
+  if [ "$any" -eq 0 ]; then
+    echo "xcat: no readable text input found." >&2
+    exit 1
   fi
 fi
 
-# Apply line-range filter (if any)
-if [ -n "$start_line" ] || [ -n "$end_line" ]; then
-  local_start="${start_line:-1}"
-  local_end="${end_line:-\$}"
-  sed -n "${local_start},${local_end}p" "$RAW_FILE" > "$PAYLOAD_FILE"
+# Apply line-range filter (if any). Only reachable for stdin/file input.
+if [ "$RANGE_SET" -eq 1 ]; then
+  range_start="${start_line:-1}"
+  if [ -n "$end_line" ]; then range_end="$end_line"; else range_end='$'; fi  # '$' = last line
+  sed -n "${range_start},${range_end}p" "$RAW_FILE" > "$PAYLOAD_FILE"
 else
   cp "$RAW_FILE" "$PAYLOAD_FILE"
 fi
 
 RANGE_DESC=$(describe_range)
 
-# Count total lines in the (uncompressed) payload
-if have wc; then
-  LINES_COPIED=$(wc -l < "$PAYLOAD_FILE" | awk '{print $1}')
-fi
+# Count total lines in the (uncompressed) payload.
+# awk's NR counts a final line that lacks a trailing newline; wc -l would not.
+LINES_COPIED=$(awk 'END{print NR}' "$PAYLOAD_FILE")
 
 COMPRESSED_NOTE=""
 if [ "$COMPRESS" -eq 1 ]; then
   COMP_FILE=$(mktemp "${TMPDIR:-/tmp}/xcat.comp.XXXXXX")
-  gzip -c "$PAYLOAD_FILE" | base64 > "$COMP_FILE"
+  # -n: omit mtime and the (temp) filename from the gzip header so the output
+  # is reproducible and does not leak internal paths into the clipboard.
+  gzip -nc "$PAYLOAD_FILE" | base64 > "$COMP_FILE"
   mv "$COMP_FILE" "$PAYLOAD_FILE"
   COMPRESSED_NOTE=" (gzip+base64 encoded)"
 fi
@@ -646,6 +723,7 @@ if [ "$QUIET" -eq 0 ]; then
     stdin) what="stdin" ;;
     file)  what="file '$INPUT_SOURCE'" ;;
     dir)   what="directory '$INPUT_SOURCE'" ;;
+    multi) what="$INPUT_SOURCE" ;;
     *)     what="input" ;;
   esac
 
