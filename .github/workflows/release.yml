@@ -1,0 +1,37 @@
+name: Release
+
+# Push a tag like v1.2.0 to publish a GitHub release. `xcat --update` installs
+# only from the latest release, and only if the script matches the attached
+# xcat.sha256 — so every release must carry both files.
+
+on:
+  push:
+    tags: [ 'v*' ]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run test suite
+        run: ./tests/run.sh
+
+      - name: Check the tag matches VERSION in the script
+        run: |
+          script_ver=$(grep -m1 '^VERSION=' xcat | sed -e 's/^VERSION=//' -e 's/"//g')
+          if [ "v$script_ver" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match VERSION=\"$script_ver\" in xcat" >&2
+            exit 1
+          fi
+
+      - name: Create checksum
+        run: sha256sum xcat > xcat.sha256
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" xcat xcat.sha256 --title "xcat $GITHUB_REF_NAME" --generate-notes

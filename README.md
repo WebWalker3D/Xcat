@@ -125,7 +125,7 @@ xcat [OPTIONS] [FILE]
 
 Numeric options are validated; `START` and `END` must be positive integers (≥ 1), and `END` cannot be less than `START`.
 
-> **Note:** options must come *before* the file argument(s) — `xcat --verify file`, not `xcat file --verify`. Line ranges apply only to a single file or stdin, not to directories or multiple files.
+> **Note:** options must come *before* the file argument(s) — `xcat --verify file`, not `xcat file --verify`. Use `--` to end options for files whose names start with a dash (`xcat -- -notes.txt`). Among several inputs, `-` stands for stdin (`grep ERR app.log | xcat - config.yml`). Line ranges apply only to a single file or stdin, not to directories or multiple files.
 
 ---
 
@@ -204,14 +204,22 @@ xcat --list-backends
 
 ## 🧠 Clipboard Detection & Auto-Install
 
-On first run, `xcat` tries the following in order:
+`xcat` picks the backend that matches the session it is running in:
 
-1. `xclip -selection clipboard`
-2. `wl-copy`
-3. `pbcopy`
-4. `clip.exe`
+1. **macOS:** `pbcopy` (even if XQuartz is running)
+2. **Wayland** (`WAYLAND_DISPLAY` set): `wl-copy`
+3. **X11** (`DISPLAY` set): `xclip -selection clipboard`
+4. `pbcopy`, then `clip.exe` (WSL)
 
-If none are available, `xcat` prints clear manual install instructions and exits.
+`xclip` and `wl-copy` are never auto-selected without a display to talk to (for
+example over a plain SSH login); `xcat` says so instead of failing with a raw
+error. `--backend=NAME` skips these checks and uses the tool you name.
+
+If nothing usable is found, `xcat` prints clear manual install instructions and exits.
+
+On WSL, text is handed to `clip.exe` as UTF-16 (via `iconv`), so accented
+characters, emoji and other non-ASCII text paste correctly. `--verify` reads the
+clipboard back through `powershell.exe` when it is available.
 
 If you pass `--install`, it will instead try to install a backend for you:
 
@@ -266,6 +274,11 @@ xcat --check-update   # report whether a newer version exists (makes no changes)
 xcat --update         # download the latest xcat and replace this file in place
 ```
 
+Updates come only from the **latest published GitHub release**, never from the
+`main` branch. `--update` downloads that release's `xcat` and installs it only if
+it matches the `xcat.sha256` published with the release; a missing or wrong
+checksum aborts the update and leaves your copy untouched.
+
 `--update` preserves the executable bit and does an atomic replace. If the
 installed file lives in a root-owned location (e.g. `/usr/local/bin`), it
 re-runs the final move with `sudo`, prompting for your password.
@@ -278,15 +291,29 @@ a newer version is available:
 xcat: a newer version (1.1.0) is available — run 'xcat --update' (current: 1.0.0).
 ```
 
-It never blocks, never runs in scripts/pipes (stderr must be a TTY), and fails
-silently when offline. Disable it entirely with:
+It is time-limited (a few seconds at most, so a dead network can't hang a
+copy), never runs in scripts/pipes (stderr must be a TTY), and fails silently
+when offline. Disable it entirely with:
 
 ```bash
 export XCAT_NO_UPDATE_CHECK=1
 ```
 
-Detection is by the `VERSION` string, so the passive notice only fires on
-tagged releases. Point updates at a fork or mirror with `XCAT_UPDATE_URL`.
+Detection is by the `VERSION` string of the latest release. Point updates at a
+fork or mirror with `XCAT_UPDATE_BASE` — a URL to a directory serving `xcat` and
+`xcat.sha256` (default:
+`https://github.com/WebWalker3D/Xcat/releases/latest/download`).
+
+### Publishing a release
+
+Bump `VERSION` in `xcat`, commit, then push a matching tag:
+
+```bash
+git tag v1.2.0 && git push origin v1.2.0
+```
+
+The `Release` workflow runs the tests, checks the tag matches `VERSION`, and
+publishes a GitHub release with `xcat` and `xcat.sha256` attached.
 
 ---
 

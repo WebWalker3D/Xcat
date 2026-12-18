@@ -47,11 +47,20 @@
 
 set -euo pipefail
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 
-# Where 'xcat --update' / '--check-update' fetch the canonical script from.
-# Override with XCAT_UPDATE_URL (useful for forks or testing).
-RAW_URL="${XCAT_UPDATE_URL:-https://raw.githubusercontent.com/WebWalker3D/Xcat/main/xcat}"
+# Where 'xcat --update' / '--check-update' fetch releases from. Updates come
+# only from the latest *published GitHub release* (never the main branch), and
+# --update installs a download only if it matches the release's xcat.sha256.
+# Override with XCAT_UPDATE_BASE (a directory URL holding xcat + xcat.sha256;
+# useful for forks, mirrors, or testing).
+UPDATE_BASE="${XCAT_UPDATE_BASE:-https://github.com/WebWalker3D/Xcat/releases/latest/download}"
+UPDATE_BASE="${UPDATE_BASE%/}"
+
+# Network time limits (seconds). The passive check runs after an ordinary copy,
+# so it gets a much tighter budget than an explicit --update.
+FETCH_TIMEOUT=30
+PASSIVE_FETCH_TIMEOUT=4
 
 # --- globals / flags --------------------------------------------------------
 
@@ -88,11 +97,43 @@ have() { command -v "$1" >/dev/null 2>&1; }
 
 # --- self-update helpers ---------------------------------------------------
 
-# fetch URL -> stdout. Returns non-zero if no downloader or the fetch fails.
+# fetch URL [MAX_SECONDS] -> stdout. Returns non-zero if no downloader or the
+# fetch fails. Always time-limited, so a black-holed network cannot hang xcat.
 fetch() {
-  if have curl; then curl -fsSL "$1"
-  elif have wget; then wget -qO- "$1"
-  else return 127
+  local url=$1 max=${2:-$FETCH_TIMEOUT}
+  if have curl; then
+    curl -fsSL --connect-timeout 3 --max-time "$max" "$url"
+  elif have wget; then
+    wget -q --timeout="$max" --tries=1 -O- "$url"
+  else
+    return 127
+  fi
+}
+
+# sha256 of a file -> stdout, or non-zero if no hashing tool is available.
+sha256_of() {
+  if have sha256sum; then sha256sum "$1" | awk '{print $1}'
+  elif have shasum; then shasum -a 256 "$1" | awk '{print $1}'
+  else return 1
+  fi
+}
+
+# Check a downloaded script against the release's published xcat.sha256.
+# Fails closed: a missing, malformed, or mismatched checksum is an error.
+verify_release_checksum() {
+  local file=$1 expected actual
+  expected=$(fetch "$UPDATE_BASE/xcat.sha256" 2>/dev/null | awk 'NR==1{print tolower($1)}') || expected=""
+  if ! [[ "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "xcat: could not get a valid checksum (xcat.sha256) for the release." >&2
+    return 1
+  fi
+  if ! actual=$(sha256_of "$file"); then
+    echo "xcat: need sha256sum or shasum to verify the update." >&2
+    return 1
+  fi
+  if [ "$actual" != "$expected" ]; then
+    echo "xcat: checksum mismatch for the downloaded update (expected $expected, got $actual)." >&2
+    return 1
   fi
 }
 
@@ -108,12 +149,23 @@ resolve_self() {
   printf '%s/%s\n' "$dir" "$(basename "$src")"
 }
 
-# version_gt A B -> 0 if A is strictly newer than B (semantic version order).
+# version_gt A B -> 0 if A is strictly newer than B (numeric MAJOR.MINOR.PATCH;
+# a leading "v" and any -prerelease/+build suffix are ignored). Pure bash, so
+# it does not depend on `sort -V`, which older BSD/macOS sort lacks.
 version_gt() {
-  [ "$1" = "$2" ] && return 1
-  local hi
-  hi=$(printf '%s\n%s\n' "$1" "$2" | sort -V 2>/dev/null | tail -n1) || return 1
-  [ "$hi" = "$1" ]
+  local a=${1#v} b=${2#v} i x y
+  a=${a%%[-+]*}; b=${b%%[-+]*}
+  local -a A B
+  IFS=. read -r -a A <<<"$a"
+  IFS=. read -r -a B <<<"$b"
+  local n=${#A[@]}; [ "${#B[@]}" -gt "$n" ] && n=${#B[@]}
+  for (( i = 0; i < n; i++ )); do
+    x=${A[i]:-0}; y=${B[i]:-0}
+    is_uint "$x" && is_uint "$y" || return 1   # unparseable: never "newer"
+    (( 10#$x > 10#$y )) && return 0
+    (( 10#$x < 10#$y )) && return 1
+  done
+  return 1
 }
 
 # Pull VERSION="x" out of a downloaded xcat.
@@ -122,17 +174,66 @@ extract_version() {
 }
 
 # Download the remote script and confirm it actually looks like xcat.
-# On success, echoes the temp path (caller removes it); on failure, returns 1.
+# On success, echoes the temp path (caller removes it). On failure returns:
+#   1 network error / unreachable   2 no published release (HTTP 404 etc.)
+#   3 downloaded something that is not an xcat script
 download_remote() {
-  local tmp
+  local tmp rc=0
   tmp=$(mktemp "${TMPDIR:-/tmp}/xcat.update.XXXXXX") || return 1
-  if ! fetch "$RAW_URL" > "$tmp" 2>/dev/null; then
-    rm -f "$tmp"; return 1
+  fetch "$UPDATE_BASE/xcat" > "$tmp" 2>/dev/null || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    rm -f "$tmp"
+    # curl 22 = HTTP error status, curl 37 = file:// not found, wget 8 = server error.
+    case "$rc" in 22|37|8) return 2 ;; *) return 1 ;; esac
   fi
-  if ! head -n1 "$tmp" | grep -q '^#!' || ! grep -q '^VERSION=' "$tmp"; then
-    rm -f "$tmp"; return 1
+  if ! head -n1 "$tmp" | grep -q '^#!' || [ -z "$(extract_version "$tmp")" ]; then
+    rm -f "$tmp"; return 3
   fi
   printf '%s\n' "$tmp"
+}
+
+# Explain a download_remote failure code.
+download_error() {
+  case "$1" in
+    2) echo "xcat: no published release found at $UPDATE_BASE (nothing to update to yet)." >&2 ;;
+    3) echo "xcat: the update source returned something that is not an xcat script." >&2 ;;
+    *) echo "xcat: could not reach the update source ($UPDATE_BASE/xcat)." >&2 ;;
+  esac
+}
+
+# Octal permission bits of a file (GNU or BSD stat), default 755.
+file_mode() {
+  stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null || echo 755
+}
+
+# install_over NEW TARGET: atomically replace TARGET with NEW, keeping TARGET's
+# permissions. The new file is staged in TARGET's own directory so the final
+# step is a same-filesystem rename (readers never see a half-written file).
+# Uses sudo only when that directory is not writable; installed that way, the
+# file is root-owned like the rest of a system bin directory.
+install_over() {
+  local new=$1 target=$2 dir mode staged
+  dir=$(dirname "$target")
+  mode=$(file_mode "$target")
+  if [ -w "$dir" ]; then
+    staged=$(mktemp "$dir/.xcat.update.XXXXXX") || return 1
+    if cat "$new" > "$staged" && chmod "$mode" "$staged" && mv -f "$staged" "$target"; then
+      return 0
+    fi
+    rm -f "$staged"; return 1
+  fi
+  if ! have sudo; then
+    echo "xcat: $dir is not writable and sudo is unavailable." >&2
+    echo "      Install manually: sudo install -m $mode '$new' '$target'" >&2
+    return 1
+  fi
+  [ "$QUIET" -eq 0 ] && echo "xcat: $dir is not writable; installing with sudo..." >&2
+  staged="$dir/.xcat.update.$$"
+  if sudo install -m "$mode" "$new" "$staged" && sudo mv -f "$staged" "$target"; then
+    return 0
+  fi
+  sudo rm -f "$staged" 2>/dev/null || true
+  return 1
 }
 
 # Explicit `--check-update`: always reports, exits 0 even when up to date.
@@ -141,17 +242,14 @@ check_update_report() {
     echo "xcat: need curl or wget to check for updates." >&2
     return 1
   fi
-  local tmp remote_ver
-  if ! tmp=$(download_remote); then
-    echo "xcat: could not reach the update source ($RAW_URL)." >&2
+  local tmp remote_ver rc=0
+  tmp=$(download_remote) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    download_error "$rc"
     return 1
   fi
   remote_ver=$(extract_version "$tmp")
   rm -f "$tmp"
-  if [ -z "$remote_ver" ]; then
-    echo "xcat: could not determine the latest version." >&2
-    return 1
-  fi
   if version_gt "$remote_ver" "$VERSION"; then
     echo "xcat: update available: $VERSION -> $remote_ver (run 'xcat --update')."
   else
@@ -171,39 +269,32 @@ do_update() {
     echo "xcat: cannot locate this script's path to update it." >&2
     return 1
   fi
-  local tmp remote_ver
-  if ! tmp=$(download_remote); then
-    echo "xcat: update download failed or returned an unexpected file." >&2
+  local tmp remote_ver rc=0
+  tmp=$(download_remote) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    download_error "$rc"
     return 1
   fi
   remote_ver=$(extract_version "$tmp")
-  if [ -n "$remote_ver" ] && ! version_gt "$remote_ver" "$VERSION"; then
+  if ! version_gt "$remote_ver" "$VERSION"; then
     [ "$QUIET" -eq 0 ] && echo "xcat: already up to date (version $VERSION)."
     rm -f "$tmp"
     return 0
   fi
 
-  # Preserve the current file's mode (keeps +x); fall back to 0755.
-  chmod --reference="$self" "$tmp" 2>/dev/null || chmod 0755 "$tmp"
-
-  if [ -w "$self" ] && [ -w "$(dirname "$self")" ]; then
-    if ! mv -f "$tmp" "$self"; then
-      echo "xcat: failed to install the update to $self." >&2
-      rm -f "$tmp"; return 1
-    fi
-  elif have sudo; then
-    [ "$QUIET" -eq 0 ] && echo "xcat: $self is not writable; installing with sudo..." >&2
-    if ! sudo mv -f "$tmp" "$self"; then
-      echo "xcat: sudo install to $self failed." >&2
-      rm -f "$tmp"; return 1
-    fi
-  else
-    echo "xcat: $self is not writable and sudo is unavailable." >&2
-    echo "      Install manually: mv '$tmp' '$self' && chmod +x '$self'" >&2
+  if ! verify_release_checksum "$tmp"; then
+    echo "xcat: refusing to install an unverified update." >&2
+    rm -f "$tmp"
     return 1
   fi
 
-  echo "xcat: updated $VERSION -> ${remote_ver:-unknown}."
+  if ! install_over "$tmp" "$self"; then
+    echo "xcat: failed to install the update to $self." >&2
+    rm -f "$tmp"; return 1
+  fi
+  rm -f "$tmp"
+
+  echo "xcat: updated $VERSION -> $remote_ver."
   return 0
 }
 
@@ -230,7 +321,8 @@ maybe_check_update() {
   # Stamp the attempt up front so an offline run doesn't retry every invocation.
   printf '%s\n' "$now" > "$stamp" 2>/dev/null || true
 
-  remote_ver=$(fetch "$RAW_URL" 2>/dev/null | extract_version /dev/stdin) || return 0
+  remote_ver=$(fetch "$UPDATE_BASE/xcat" "$PASSIVE_FETCH_TIMEOUT" 2>/dev/null \
+                 | extract_version /dev/stdin) || return 0
   [ -n "$remote_ver" ] || return 0
 
   if version_gt "$remote_ver" "$VERSION"; then
@@ -296,8 +388,8 @@ Options:
                     (runs sudo and your system package manager)
       --check-update
                     Check GitHub for a newer version and report (no changes made)
-      --update     Download the latest xcat from GitHub and replace this file
-                    in place (uses sudo if needed; preserves the +x bit)
+      --update     Download the latest xcat release, verify its checksum, and
+                    replace this file in place (uses sudo if needed; keeps +x)
       --backend=NAME
                     Force backend: xclip | wl-copy | pbcopy | clip.exe
       --types=EXTS Limit directory mode to given extensions (comma-separated, e.g. conf,service,txt)
@@ -308,8 +400,13 @@ Options:
 If FILE is omitted (or is "-"), xcat reads from stdin.
 
 Self-update: 'xcat --check-update' reports whether a newer release exists;
-'xcat --update' installs it. A passive check also runs at most once a day on an
-interactive terminal (disable with XCAT_NO_UPDATE_CHECK=1).
+'xcat --update' installs it. Updates come only from the latest published GitHub
+release and are installed only if they match its SHA-256 checksum. A passive
+check also runs at most once a day on an interactive terminal (time-limited;
+disable with XCAT_NO_UPDATE_CHECK=1).
+
+Use '--' to end options, e.g. 'xcat -- -notes.txt'. Among several inputs, '-'
+stands for stdin (labelled <stdin>).
 
 Line ranges (-s/-e/-L) apply only to a single file or stdin; they cannot be
 combined with a directory or multiple files.
@@ -345,7 +442,7 @@ is_text_file() {
   [ -r "$f" ] || return 1
   [ -s "$f" ] || return 0
   # grep -I flags a file as binary if it contains a NUL byte.
-  LC_ALL=C grep -Iq '' "$f"
+  LC_ALL=C grep -Iq -e '' -- "$f"
 }
 
 normalize_types() {
@@ -380,96 +477,105 @@ match_types() {
   return 1
 }
 
+# clip.exe decodes its input with the console code page, which garbles UTF-8
+# (é becomes Ã©). It does recognise UTF-16LE with a byte-order mark, so convert
+# when iconv is available; fall back to the raw bytes if conversion fails.
+wsl_clip_write() {
+  local buf u16 rc=0
+  buf=$(mktemp "${TMPDIR:-/tmp}/xcat.wsl.XXXXXX") || return 1
+  cat > "$buf"
+  if have iconv && u16=$(mktemp "${TMPDIR:-/tmp}/xcat.wsl16.XXXXXX") \
+     && iconv -f UTF-8 -t UTF-16LE < "$buf" > "$u16" 2>/dev/null; then
+    { printf '\377\376'; cat "$u16"; } | clip.exe || rc=$?
+  else
+    clip.exe < "$buf" || rc=$?
+  fi
+  rm -f "$buf" ${u16:+"$u16"}
+  return "$rc"
+}
+
+# Read the Windows clipboard back as UTF-8 (for --verify), dropping CRs.
+wsl_clip_read() {
+  powershell.exe -NoProfile -NonInteractive -Command \
+    '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-Clipboard -Raw' \
+    | tr -d '\r'
+}
+
+# Point CLIP_CMD / CLIP_READ_CMD at a named backend.
+use_backend() {
+  case "$1" in
+    xclip)
+      CLIP_CMD=(xclip -selection clipboard)
+      CLIP_READ_CMD=(xclip -selection clipboard -o)
+      ;;
+    wl-copy)
+      CLIP_CMD=(wl-copy)
+      CLIP_READ_CMD=(wl-paste)
+      ;;
+    pbcopy)
+      CLIP_CMD=(pbcopy)
+      CLIP_READ_CMD=(pbpaste)
+      ;;
+    clip.exe)
+      CLIP_CMD=(wsl_clip_write)
+      if have powershell.exe; then CLIP_READ_CMD=(wsl_clip_read); else CLIP_READ_CMD=(); fi
+      ;;
+  esac
+  DETECTED_BACKEND="$1"
+}
+
+# Set when a display backend is installed but its session isn't available, so
+# the "no backend" error can explain why instead of just listing tools.
+NO_DISPLAY_HINT=""
+
 resolve_clip_cmd() {
   CLIP_CMD=()
   CLIP_READ_CMD=()
   DETECTED_BACKEND=""
+  NO_DISPLAY_HINT=""
 
-  local b
-
-  # If user forced a backend, honor it
+  # If user forced a backend, honor it (no session checks: they know best).
   if [ -n "$BACKEND_OVERRIDE" ]; then
-    b="$BACKEND_OVERRIDE"
-    case "$b" in
-      xclip)
-        if have xclip; then
-          CLIP_CMD=(xclip -selection clipboard)
-          CLIP_READ_CMD=(xclip -selection clipboard -o)
-          DETECTED_BACKEND="xclip"
+    case "$BACKEND_OVERRIDE" in
+      xclip|wl-copy|pbcopy|clip.exe)
+        if have "$BACKEND_OVERRIDE"; then
+          use_backend "$BACKEND_OVERRIDE"
           return 0
-        else
-          echo "xcat: requested backend 'xclip' not available." >&2
-          return 1
         fi
-        ;;
-      wl-copy)
-        if have wl-copy; then
-          CLIP_CMD=(wl-copy)
-          CLIP_READ_CMD=(wl-paste)
-          DETECTED_BACKEND="wl-copy"
-          return 0
-        else
-          echo "xcat: requested backend 'wl-copy' not available." >&2
-          return 1
-        fi
-        ;;
-      pbcopy)
-        if have pbcopy; then
-          CLIP_CMD=(pbcopy)
-          CLIP_READ_CMD=(pbpaste)
-          DETECTED_BACKEND="pbcopy"
-          return 0
-        else
-          echo "xcat: requested backend 'pbcopy' not available." >&2
-          return 1
-        fi
-        ;;
-      clip.exe)
-        if have clip.exe; then
-          CLIP_CMD=(clip.exe)
-          # No easy generic readback for clip.exe; VERIFY will be disabled.
-          CLIP_READ_CMD=()
-          DETECTED_BACKEND="clip.exe"
-          return 0
-        else
-          echo "xcat: requested backend 'clip.exe' not available." >&2
-          return 1
-        fi
+        echo "xcat: requested backend '$BACKEND_OVERRIDE' not available." >&2
+        return 1
         ;;
       *)
-        echo "xcat: unknown backend '$b' (valid: xclip, wl-copy, pbcopy, clip.exe)" >&2
+        echo "xcat: unknown backend '$BACKEND_OVERRIDE' (valid: xclip, wl-copy, pbcopy, clip.exe)" >&2
         return 1
         ;;
     esac
   fi
 
-  # Autodetect (with install attempts)
-  if have xclip; then
-    CLIP_CMD=(xclip -selection clipboard)
-    CLIP_READ_CMD=(xclip -selection clipboard -o)
-    DETECTED_BACKEND="xclip"
-    return 0
-  fi
-  if have wl-copy; then
-    CLIP_CMD=(wl-copy)
-    CLIP_READ_CMD=(wl-paste)
-    DETECTED_BACKEND="wl-copy"
-    return 0
-  fi
-  if have pbcopy; then
-    CLIP_CMD=(pbcopy)
-    CLIP_READ_CMD=(pbpaste)
-    DETECTED_BACKEND="pbcopy"
-    return 0
-  fi
-  if have clip.exe; then
-    CLIP_CMD=(clip.exe)
-    CLIP_READ_CMD=()
-    DETECTED_BACKEND="clip.exe"
-    return 0
+  # Autodetect, matched to the session we are actually in: wl-copy needs a
+  # Wayland compositor and xclip an X display, so a Wayland session prefers
+  # wl-copy (xclip would only reach XWayland), and neither is used over a bare
+  # SSH session where they would just fail. macOS prefers pbcopy even with
+  # XQuartz running.
+  local order=() b
+  [ "$(uname -s 2>/dev/null)" = "Darwin" ] && order+=(pbcopy)
+  [ -n "${WAYLAND_DISPLAY-}" ] && order+=(wl-copy)
+  [ -n "${DISPLAY-}" ] && order+=(xclip)
+  order+=(pbcopy clip.exe)
+  for b in "${order[@]}"; do
+    if have "$b"; then
+      use_backend "$b"
+      return 0
+    fi
+  done
+
+  if have xclip || have wl-copy; then
+    NO_DISPLAY_HINT="xclip/wl-copy is installed, but this session has no graphical display
+(DISPLAY and WAYLAND_DISPLAY are unset; e.g. a plain SSH login). Use 'ssh -X',
+run xcat in a desktop terminal, or force one with --backend=NAME."
   fi
 
-  # Nothing installed. Only try to install a backend when explicitly asked,
+  # Nothing usable. Only try to install a backend when explicitly asked,
   # since installation runs sudo and mutates the system.
   if [ "$AUTO_INSTALL" -eq 0 ]; then
     return 1
@@ -477,51 +583,10 @@ resolve_clip_cmd() {
 
   # Try to infer environment and install
   if [ -n "${WAYLAND_DISPLAY-}" ]; then
-    if try_install wl-clipboard && have wl-copy; then
-      CLIP_CMD=(wl-copy)
-      CLIP_READ_CMD=(wl-paste)
-      DETECTED_BACKEND="wl-copy"
-      return 0
-    fi
-    if try_install xclip && have xclip; then
-      CLIP_CMD=(xclip -selection clipboard)
-      CLIP_READ_CMD=(xclip -selection clipboard -o)
-      DETECTED_BACKEND="xclip"
-      return 0
-    fi
+    if try_install wl-clipboard && have wl-copy; then use_backend wl-copy; return 0; fi
+    if [ -n "${DISPLAY-}" ] && try_install xclip && have xclip; then use_backend xclip; return 0; fi
   elif [ -n "${DISPLAY-}" ]; then
-    if try_install xclip && have xclip; then
-      CLIP_CMD=(xclip -selection clipboard)
-      CLIP_READ_CMD=(xclip -selection clipboard -o)
-      DETECTED_BACKEND="xclip"
-      return 0
-    fi
-    if try_install wl-clipboard && have wl-copy; then
-      CLIP_CMD=(wl-copy)
-      CLIP_READ_CMD=(wl-paste)
-      DETECTED_BACKEND="wl-copy"
-      return 0
-    fi
-  fi
-
-  # macOS attempt (brew)
-  if [ "$(uname -s)" = "Darwin" ] && have brew; then
-    if have pbcopy; then
-      CLIP_CMD=(pbcopy)
-      CLIP_READ_CMD=(pbpaste)
-      DETECTED_BACKEND="pbcopy"
-      return 0
-    fi
-  fi
-
-  # WSL fallback
-  if grep -qi microsoft /proc/version 2>/dev/null; then
-    if have clip.exe; then
-      CLIP_CMD=(clip.exe)
-      CLIP_READ_CMD=()
-      DETECTED_BACKEND="clip.exe"
-      return 0
-    fi
+    if try_install xclip && have xclip; then use_backend xclip; return 0; fi
   fi
 
   return 1
@@ -670,32 +735,42 @@ while getopts ":s:e:L:hqvpV-:" opt; do
           ;;
         *)
           echo "xcat: unknown option -- --$OPTARG" >&2
-          usage
+          usage >&2
           exit 2
           ;;
       esac
       ;;
     \?)
       echo "xcat: invalid option -- -$OPTARG" >&2
-      usage
+      usage >&2
       exit 2
       ;;
     :)
       echo "xcat: option -$OPTARG requires an argument" >&2
-      usage
+      usage >&2
       exit 2
       ;;
   esac
 done
+# Did getopts stop at an explicit "--"? If so, everything after it is a path,
+# even if it starts with a dash (e.g. 'xcat -- -notes.txt').
+END_OF_OPTS=0
+if [ "$OPTIND" -gt 1 ]; then
+  _prev=$((OPTIND-1))
+  [ "${!_prev}" = "--" ] && END_OF_OPTS=1
+  unset _prev
+fi
 shift $((OPTIND-1))
 
 # getopts stops at the first non-option, so any remaining "-x"/"--x" argument is
 # an option placed after a file. Catch it with a clear message instead of later
 # failing with a confusing "file not found: --verify".
 for _arg in ${@+"$@"}; do
+  [ "$END_OF_OPTS" -eq 1 ] && break
   if [ "$_arg" != "-" ] && [ "${_arg#-}" != "$_arg" ]; then
     echo "xcat: options must come before file arguments (saw '$_arg' after a path)." >&2
     echo "      e.g. 'xcat --verify FILE', not 'xcat FILE --verify'." >&2
+    echo "      For a file whose name starts with '-', use 'xcat -- $_arg' or './$_arg'." >&2
     exit 2
   fi
 done
@@ -736,6 +811,10 @@ fi
 # --- main ------------------------------------------------------------------
 
 if ! resolve_clip_cmd; then
+  if [ -n "$NO_DISPLAY_HINT" ]; then
+    printf 'xcat: no usable clipboard backend.\n%s\n' "$NO_DISPLAY_HINT" >&2
+    exit 1
+  fi
   cat >&2 <<'EOF'
 xcat: no compatible clipboard tool found.
 Tried: xclip (X11), wl-copy (Wayland), pbcopy (macOS), clip.exe (WSL).
@@ -808,7 +887,28 @@ else
   fi
   : > "$RAW_FILE"
   any=0
+  stdin_used=0
   for path in "$@"; do
+    if [ "$path" = "-" ]; then
+      # "-" among other inputs means stdin, labelled <stdin> like a path.
+      if [ "$stdin_used" -eq 1 ]; then
+        echo "xcat: stdin ('-') can only be given once." >&2
+        exit 2
+      fi
+      stdin_used=1
+      STDIN_FILE=$(mktemp "${TMPDIR:-/tmp}/xcat.stdin.XXXXXX")
+      trap 'rm -f "$RAW_FILE" "$PAYLOAD_FILE" "$STDIN_FILE"' EXIT
+      cat > "$STDIN_FILE"
+      if ! is_text_file "$STDIN_FILE"; then
+        echo "xcat: refusing to operate on non-text stdin." >&2
+        exit 1
+      fi
+      printf '%s\n' "<stdin>" >> "$RAW_FILE"
+      cat "$STDIN_FILE" >> "$RAW_FILE"
+      printf '\n' >> "$RAW_FILE"
+      any=1
+      continue
+    fi
     if [ -d "$path" ]; then
       if dir_to_stream "$path" >> "$RAW_FILE"; then any=1; fi
       continue
@@ -869,12 +969,12 @@ elif have shasum; then
   SHA=$(shasum -a 1 "$PAYLOAD_FILE" | awk '{print $1}')
 fi
 
-# Clipboard + optional tee
+# Copy to the clipboard, then (with --tee) print the same payload to stdout.
+# Done sequentially rather than via tee >(...) so the copy has finished before
+# xcat exits and stdout really receives the payload.
+"${CLIP_CMD[@]}" < "$PAYLOAD_FILE" >/dev/null
 if [ "$TEE_MODE" -eq 1 ]; then
-  # Print to stdout and copy in parallel
-  cat "$PAYLOAD_FILE" | tee >( "${CLIP_CMD[@]}" >/dev/null ) >/dev/null
-else
-  cat "$PAYLOAD_FILE" | "${CLIP_CMD[@]}" >/dev/null
+  cat "$PAYLOAD_FILE"
 fi
 
 # Preview (from payload, i.e., after line-range & compression decisions)
