@@ -919,7 +919,7 @@ RANGE_SET=0
 if [ -n "$start_line" ] || [ -n "$end_line" ]; then RANGE_SET=1; fi
 
 if (( DIFF )); then
-  INPUT_KIND=diff
+  INPUT_KIND="diff"
   INPUT_SOURCE=changes.diff
   diff_args=(--no-color --no-ext-diff --no-textconv)
   if (( STAGED )); then diff_args+=(--cached); fi
