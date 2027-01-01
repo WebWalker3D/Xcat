@@ -47,7 +47,7 @@
 
 set -euo pipefail
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 
 # Where 'xcat --update' / '--check-update' fetch releases from. Updates come
 # only from the latest *published GitHub release* (never the main branch), and
@@ -73,6 +73,7 @@ PREVIEW=0
 VERIFY=0
 COMPRESS=0
 TEE_MODE=0
+MARKDOWN=0 RECURSIVE=0 GITIGNORE=0 TOKENS=0 REDACT=0 DIFF=0 STAGED=0
 LIST_BACKENDS_ONLY=0
 VERSION_ONLY=0
 AUTO_INSTALL=0
@@ -374,6 +375,13 @@ Usage: xcat [OPTIONS] [FILE...]
 Copy file(s) or stdin to clipboard. Optionally restrict to a line range.
 
 Options:
+  --markdown        Fence each source with its language for chat or reviews
+  --recursive       Descend into visible subdirectories without following links
+  --gitignore       Honor Git ignore rules during directory scans (requires Git)
+  --tokens          Estimate clipboard tokens on stderr (bytes / 4, rounded up)
+  --redact          Mask common secrets before copying (best effort, Python 3)
+  --diff            Copy unstaged Git changes, optionally limited to paths
+  --staged          With --diff, copy staged changes instead
   -s START         1-based start line (inclusive)
   -e END           1-based end line (inclusive)
   -L A:B           Shorthand for range; either side may be empty (e.g., :50 or 15:)
@@ -412,7 +420,7 @@ Line ranges (-s/-e/-L) apply only to a single file or stdin; they cannot be
 combined with a directory or multiple files.
 
 If FILE is a directory (or you pass several paths), xcat will:
-  • Concatenate all regular *text* files (directories are non-recursive),
+  • Concatenate all regular *text* files (non-recursive by default),
   • Optionally filter by extension via --types (directory mode only),
   • Prefix each file’s content with its full path,
   • Send the combined output to your clipboard.
@@ -610,45 +618,98 @@ list_backends() {
   fi
 }
 
-dir_to_stream() {
-  # Concatenate all regular text files in a directory (non-recursive),
-  # prefixing each chunk with its full path.
-  local dir="$1"
-  local f
-  shopt -s nullglob
-  local entries=( "$dir"/* )
-  shopt -u nullglob
+# Output one complete Markdown block. Use a fence longer than any in the source.
+markdown_block() {
+  local label=$1 file=$2 lang fence
+  case "${label##*.}" in
+    py) lang=python ;; js|mjs|cjs) lang=javascript ;; ts) lang=typescript ;;
+    sh|bash) lang=bash ;; rs) lang=rust ;; rb) lang=ruby ;; md) lang=markdown ;;
+    yml|yaml) lang=yaml ;; kt) lang=kotlin ;; h) lang=c ;; hpp) lang=cpp ;;
+    go|json|toml|html|css|sql|c|cpp|java|swift|php|tsx|jsx|xml|diff|lua)
+      lang=${label##*.} ;;
+    *) lang=text ;;
+  esac
+  fence=$(LC_ALL=C awk 'BEGIN {n=3}
+    {while (match($0, /`+/)) {
+      if (RLENGTH>=n) n=RLENGTH+1
+      $0=substr($0,RSTART+RLENGTH)
+    }}
+    END {for(i=0;i<n;i++) printf "`"}' "$file") || return 1
+  printf '%s%s\n' "$fence" "$lang" || return 1
+  cat -- "$file" || return 1
+  if [[ -s $file && -n $(tail -c 1 < "$file") ]]; then printf '\n'; fi
+  printf '%s\n' "$fence"
+}
 
-  local files=()
-  for f in ${entries[@]+"${entries[@]}"}; do
-    [ -f "$f" ] && files+=( "$f" )
-  done
-
-  if [ "${#files[@]}" -eq 0 ]; then
-    echo "xcat: no regular files in directory: $dir" >&2
-    return 1
+append_source() {
+  local label=$1 file=$2
+  if (( MARKDOWN )); then
+    printf '### %s\n\n' "${label//$'\n'/ }" || return 1
+    markdown_block "$label" "$file" || return 1
+  else
+    printf '%s\n' "$label" || return 1
+    cat -- "$file" || return 1
   fi
+  printf '\n'
+}
 
-  local any_text=0
-  for f in "${files[@]}"; do
-    if ! match_types "$f"; then
-      [ "$VERBOSE" -eq 1 ] && echo "xcat: skipping due to type filter: $f" >&2
+# Use Git's own nested ignore and negation rules, including for tracked files.
+walk_dir() {
+  local dir=$1 f rc
+  [[ -r $dir && -x $dir ]] || { echo "xcat: cannot read directory: $dir" >&2; return 1; }
+  for f in "$dir"/*; do
+    [[ -e $f && ${f##*/} != .* ]] || continue
+    if (( RECURSIVE || GITIGNORE )) && [[ -L $f ]]; then continue; fi
+    if (( GITIGNORE )); then
+      if git -C "$dir" check-ignore --no-index -q -- "./${f##*/}"; then
+        continue
+      else
+        rc=$?
+        [[ $rc == 1 ]] || return 1
+      fi
+    fi
+    if [[ -d $f ]]; then
+      if (( RECURSIVE )); then walk_dir "$f" || return 1; fi
       continue
     fi
-    if ! is_text_file "$f"; then
-      [ "$VERBOSE" -eq 1 ] && echo "xcat: skipping non-text file: $f" >&2
+    [[ -f $f && ! $f -ef $RAW_FILE && ! $f -ef $PAYLOAD_FILE ]] || continue
+    if ! match_types "$f" || ! is_text_file "$f"; then
+      if (( VERBOSE )); then echo "xcat: skipping filtered or non-text file: $f" >&2; fi
       continue
     fi
+    append_source "$f" "$f" || return 1
     any_text=1
-    printf '%s\n' "$f"
-    cat -- "$f"
-    printf '\n'
   done
+  return 0
+}
 
-  if [ "$any_text" -eq 0 ]; then
-    echo "xcat: no text files in directory (after filters): $dir" >&2
+dir_to_stream() {
+  local any_text=0
+  if (( GITIGNORE )) && [[ $(git -C "$1" rev-parse --is-inside-work-tree) != true ]]; then
+    echo 'xcat: --gitignore requires a Git working tree.' >&2
     return 1
   fi
+  walk_dir "$1" || return 1
+  if (( ! any_text )); then
+    echo "xcat: no text files in directory (after filters): $1" >&2
+    return 1
+  fi
+}
+
+# Apply to the assembled text before compression or any user-visible output.
+redact_payload() {
+  python3 - "$1" <<'PY'
+import re, sys
+with open(sys.argv[1], 'rb') as source:
+    data = source.read()
+mask = b'[REDACTED]'
+data = re.sub(rb'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)', mask, data, flags=re.S)
+data = re.sub(rb'(?i)(https?://[^/\s:@]+:)[^/\s@]+@', rb'\1[REDACTED]@', data)
+data = re.sub(rb'(?i)(\b(?:bearer|basic)[ \t]+)[^\s",;]+', rb'\1[REDACTED]', data)
+data = re.sub(rb"(?i)(\b[\w.-]*(?:api[_-]?key|password|passwd|pwd|token|secret|access[_-]?key|authorization|cookie)[\"']?[ \t]*[:=][ \t]*)[^\r\n]+", rb'\1[REDACTED]', data)
+data = re.sub(rb'\b(?:gh[pousr]_|github_pat_|sk-|AKIA|ASIA|xox[baprs]-)[A-Za-z0-9_-]{10,}', mask, data)
+sys.stdout.buffer.write(data)
+PY
 }
 
 preview_payload() {
@@ -720,6 +781,13 @@ while getopts ":s:e:L:hqvpV-:" opt; do
         version) VERSION_ONLY=1 ;;
         verify) VERIFY=1 ;;
         compress) COMPRESS=1 ;;
+        markdown) MARKDOWN=1 ;;
+        recursive) RECURSIVE=1 ;;
+        gitignore) GITIGNORE=1 ;;
+        tokens) TOKENS=1 ;;
+        redact) REDACT=1 ;;
+        diff) DIFF=1 ;;
+        staged) STAGED=1 ;;
         tee) TEE_MODE=1 ;;
         install) AUTO_INSTALL=1 ;;
         update) DO_UPDATE=1 ;;
@@ -810,6 +878,18 @@ fi
 
 # --- main ------------------------------------------------------------------
 
+if (( GITIGNORE || RECURSIVE )); then
+  has_dir=0
+  for path in "$@"; do
+    if [[ -d $path ]]; then has_dir=1; break; fi
+  done
+  if (( ! has_dir )); then echo "xcat: directory options need a directory" >&2; exit 2; fi
+fi
+if (( STAGED && ! DIFF )); then echo "xcat: --staged requires --diff" >&2; exit 2; fi
+if (( DIFF )) && [[ -n $start_line$end_line || $RECURSIVE$GITIGNORE != 00 || ${#TYPE_FILTER[@]} -gt 0 ]]; then
+  echo "xcat: --diff cannot use ranges or directory filters" >&2; exit 2
+fi
+if (( REDACT )) && ! have python3; then echo "xcat: --redact requires python3" >&2; exit 1; fi
 if ! resolve_clip_cmd; then
   if [ -n "$NO_DISPLAY_HINT" ]; then
     printf 'xcat: no usable clipboard backend.\n%s\n' "$NO_DISPLAY_HINT" >&2
@@ -838,7 +918,14 @@ trap 'rm -f "$RAW_FILE" "$PAYLOAD_FILE"' EXIT
 RANGE_SET=0
 if [ -n "$start_line" ] || [ -n "$end_line" ]; then RANGE_SET=1; fi
 
-if [ $# -eq 0 ] || { [ $# -eq 1 ] && [ "$1" = "-" ]; }; then
+if (( DIFF )); then
+  INPUT_KIND=diff
+  INPUT_SOURCE=changes.diff
+  diff_args=(--no-color --no-ext-diff --no-textconv)
+  if (( STAGED )); then diff_args+=(--cached); fi
+  git diff "${diff_args[@]}" -- "$@" > "$RAW_FILE"
+  if [[ ! -s $RAW_FILE ]]; then echo "xcat: no matching changes" >&2; exit 1; fi
+elif [ $# -eq 0 ] || { [ $# -eq 1 ] && [ "$1" = "-" ]; }; then
   # No path, or an explicit "-", means read stdin.
   INPUT_KIND="stdin"
   INPUT_SOURCE=""
@@ -903,14 +990,16 @@ else
         echo "xcat: refusing to operate on non-text stdin." >&2
         exit 1
       fi
-      printf '%s\n' "<stdin>" >> "$RAW_FILE"
-      cat "$STDIN_FILE" >> "$RAW_FILE"
-      printf '\n' >> "$RAW_FILE"
+      append_source "<stdin>" "$STDIN_FILE" >> "$RAW_FILE"
       any=1
       continue
     fi
     if [ -d "$path" ]; then
-      if dir_to_stream "$path" >> "$RAW_FILE"; then any=1; fi
+      if dir_to_stream "$path" >> "$RAW_FILE"; then
+        any=1
+      elif (( RECURSIVE || GITIGNORE || MARKDOWN )); then
+        exit 1
+      fi
       continue
     fi
     if [ ! -e "$path" ]; then
@@ -925,9 +1014,7 @@ else
       echo "xcat: refusing to operate on non-text file: $path" >&2
       exit 1
     fi
-    printf '%s\n' "$path" >> "$RAW_FILE"
-    cat -- "$path" >> "$RAW_FILE"
-    printf '\n' >> "$RAW_FILE"
+    append_source "$path" "$path" >> "$RAW_FILE"
     any=1
   done
   if [ "$any" -eq 0 ]; then
@@ -945,6 +1032,14 @@ else
   cp "$RAW_FILE" "$PAYLOAD_FILE"
 fi
 
+if (( MARKDOWN )) && [[ $INPUT_KIND != multi && $INPUT_KIND != dir ]]; then
+  markdown_block "$INPUT_SOURCE" "$PAYLOAD_FILE" > "$RAW_FILE"
+  mv "$RAW_FILE" "$PAYLOAD_FILE"
+fi
+if (( REDACT )); then
+  redact_payload "$PAYLOAD_FILE" > "$RAW_FILE"
+  mv "$RAW_FILE" "$PAYLOAD_FILE"
+fi
 RANGE_DESC=$(describe_range)
 
 # Count total lines in the (uncompressed) payload.
@@ -967,6 +1062,11 @@ if have sha1sum; then
   SHA=$(sha1sum "$PAYLOAD_FILE" | awk '{print $1}')
 elif have shasum; then
   SHA=$(shasum -a 1 "$PAYLOAD_FILE" | awk '{print $1}')
+fi
+
+if (( TOKENS )); then
+  bytes=$(wc -c < "$PAYLOAD_FILE")
+  printf 'xcat: ~%d tokens (rough estimate, 4 bytes/token)\n' "$(( (bytes + 3) / 4 ))" >&2
 fi
 
 # Copy to the clipboard, then (with --tee) print the same payload to stdout.
@@ -1003,6 +1103,7 @@ if [ "$QUIET" -eq 0 ]; then
     stdin) what="stdin" ;;
     file)  what="file '$INPUT_SOURCE'" ;;
     dir)   what="directory '$INPUT_SOURCE'" ;;
+    diff) what="Git diff" ;;
     multi) what="$INPUT_SOURCE" ;;
     *)     what="input" ;;
   esac
@@ -1025,4 +1126,3 @@ fi
 
 # Passive, throttled "update available" notice (terminal-only, at most daily).
 maybe_check_update
-

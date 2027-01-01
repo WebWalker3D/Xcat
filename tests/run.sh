@@ -326,6 +326,55 @@ else
   note "skipping clip.exe tests (no iconv)"
 fi
 
+# Context exports and Git integration
+repo="$WORK/project"
+mkdir -p "$repo/src/nested" "$repo/vendor"
+git init -q "$repo"
+printf 'vendor/\n*.local\n' > "$repo/.gitignore"
+printf 'skip.py\n' > "$repo/src/.gitignore"
+printf 'ignored\n' > "$repo/vendor/bad.py"
+printf 'ignored\n' > "$repo/src/skip.py"
+printf 'ignored\n' > "$repo/private.local"
+printf 'hidden\n' > "$repo/.env"
+printf 'other\n' > "$repo/src/nested/notes.txt"
+py="$repo/src/nested/my app.py"
+printf 'one\ntwo\n' > "$py"
+ln -s "$repo" "$repo/src/loop"
+run -q --recursive --gitignore --types=py "$repo"
+assert_eq "nested Git ignores, spaces, types and symlinks" "$py"$'\none\ntwo' "$(clip)"
+run -q --markdown -L 2: "$py"
+assert_eq "range before Markdown" $'```python\ntwo\n```' "$(clip)"
+printf '```' | run -q --markdown
+assert_eq "longer fence and no final newline" $'````text\n```\n````' "$(clip)"
+run -q --markdown "$py" "$A"
+assert_contains "multiple labelled fences" "$(clip)" "### $A"
+out=$(printf '12345' | run -q --tokens --tee 2>"$WORK/count")
+assert_eq "tokens keeps stdout clean" "12345" "$out"
+assert_contains "estimate rounds up" "$(cat "$WORK/count")" "~2 tokens"
+out=$(printf 'API_KEY=example\nAuthorization: Bearer abc\nkeep\n' | run -q --tee --redact)
+assert_eq "redacted stdout" $'API_KEY=[REDACTED]\nAuthorization: [REDACTED]\nkeep' "$out"
+assert_eq "redacted clipboard" "$out" "$(clip)"
+printf '{"password":"example"}\n' | run -q --redact --compress
+assert_eq "mask before compression" '{"password":[REDACTED]' "$(clip | base64 -d | gzip -d)"
+git -C "$repo" add src
+git -C "$repo" -c user.name=Test -c user.email=test@example.org commit -qm base
+printf 'three\n' >> "$py"
+git -C "$repo" add src
+printf 'four\n' >> "$py"
+(cd "$repo" && run -q --diff --markdown src)
+assert_contains "unstaged diff" "$(clip)" "+four"
+assert_contains "diff syntax" "$(clip)" '```diff'
+(cd "$repo" && run -q --diff --staged)
+assert_eq "staged only" "$(git -C "$repo" diff --cached)" "$(clip)"
+before=$(clip)
+(cd "$repo" && run -q --diff vendor 2>/dev/null)
+assert_rc "empty diff fails" 1 $?
+assert_eq "empty diff preserves clipboard" "$before" "$(clip)"
+run -q --diff -L 1:3 2>/dev/null
+assert_rc "reject diff plus ranges" 2 $?
+run -q --staged 2>/dev/null
+assert_rc "reject standalone staged" 2 $?
+
 # ============================================================================
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

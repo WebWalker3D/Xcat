@@ -1,10 +1,42 @@
-# xcat
+# xcat — Copy exactly what your AI assistant needs
 
-`xcat` is a feature-packed, dependency-light Bash utility that **copies files, stdin, or directory contents to your clipboard** — with optional line ranges, preview, compression, verification, and backend autodetection.  
+Copy lines of code, a directory of source files, or a Git patch straight to the
+clipboard. Paste into ChatGPT, Claude, a code review, or a bug report. Xcat runs
+locally in Bash and sends no clipboard content to an AI service.
 
-It’s made for those “show me the exact lines you’re talking about” moments: logs, snippets, configs, or code blocks — with safety, style, and speed.  
+```bash
+xcat --markdown -L 120:180 app.py
+xcat --recursive --gitignore --types=py,rs --markdown --tokens src/
+xcat --diff --redact --markdown
+docker logs mycontainer 2>&1 | tail -100 | xcat --redact
+```
 
----
+![Xcat terminal demo showing a fenced snippet, a directory and a patch](docs/demo.gif)
+
+The demo uses `--tee` to show what gets copied. Omit it to keep code out of
+terminal scrollback. Flags go **before** paths.
+
+## Context options
+
+| Option | Behavior |
+| --- | --- |
+| `--markdown` | Fence each source separately. Detect common languages by extension, use text for unknown files and stdin, and lengthen fences for embedded backticks. |
+| `--recursive` | Descend into visible subdirectories. Combine with `--types=py,rs` to narrow the selection. |
+| `--gitignore` | Apply Git's ignore rules during directory scans, including nested rules and exclusions, even for tracked files. Requires Git and a working tree. |
+| `--tokens` | Print a rough estimate to stderr, including with `-q`. Counts final clipboard bytes divided by four, rounded up. This can vary substantially from a model tokenizer. |
+| `--redact` | Use Python 3 to mask common credential assignments, authorization headers, provider tokens, HTTP URL passwords and PEM private keys before compression, preview, tee and copying. |
+| `--diff` | Copy unstaged Git changes. Add `--staged` for the index. Optional paths restrict the diff, e.g. `xcat --diff --staged --markdown src/`. |
+
+Directory scans skip dotfiles by default. Recursive and Git-aware scans skip
+symlinks inside the scanned directory. Explicit file arguments bypass directory
+filters. Git diff excludes untracked files and cannot be combined with line
+ranges, directory filters or recursion. An empty diff leaves the clipboard alone.
+
+**Review before sharing.** Redaction is best effort. It can mask the rest of an
+assignment line, change syntax or miss secrets, especially split values, partial
+keys and unfamiliar formats. File selection and line ranges happen first.
+Preview runs **after** copying. Clipboard history may retain what you copy.
+Git ignore rules alone cannot guarantee a safe paste.
 
 ## ✨ Features
 
@@ -12,7 +44,7 @@ It’s made for those “show me the exact lines you’re talking about” momen
   - A file  
   - Several files at once (each prefixed with its path)  
   - Standard input (pipes) — omit the argument or pass `-`  
-  - All regular files in a directory (non-recursive)
+  - All regular files in a directory (non-recursive by default)
 - 🔢 **Optional line ranges**:
   - `-s START` / `-e END` (1-based, inclusive)  
   - `-L START:END` shorthand (either side can be omitted)
@@ -25,7 +57,7 @@ It’s made for those “show me the exact lines you’re talking about” momen
   - `apt-get`, `dnf`, `yum`, `pacman`, `zypper`, or `brew`
   - (opt-in only — xcat never runs `sudo` unless you ask it to)
 - 🧱 **Directory mode**:
-  - Non-recursive  
+  - Non-recursive by default  
   - Concatenates all regular text files  
   - Supports `--types=ext1,ext2` filters  
   - Prefixes each chunk with its full path
@@ -67,11 +99,20 @@ package manager (this runs `sudo`).
 
 ## 🧩 Installation
 
+For the latest source, including these context options, install without sudo
+with Git and Make. Ensure `~/.local/bin` is on your PATH.
+
 ```bash
-sudo curl -L https://raw.githubusercontent.com/WebWalker3D/Xcat/main/xcat \
-  -o /usr/local/bin/xcat
-sudo chmod +x /usr/local/bin/xcat
-````
+git clone https://github.com/WebWalker3D/Xcat.git
+cd Xcat
+make install
+```
+
+Alternatively, on Debian or Ubuntu, build a local package from the checkout
+with `make deb` (requires dpkg-deb), then install it with
+`sudo apt install ./webwalker3d-xcat_1.3.0_all.deb`. Rebuild and reinstall for
+updates to package-managed installations. For a single-file installation
+without Make, run `install -Dm755 xcat "$HOME/.local/bin/xcat"` on Linux.
 
 Verify it’s working:
 
@@ -94,7 +135,7 @@ xcat [OPTIONS] [FILE]
 * If `FILE` is omitted, `xcat` reads from **stdin**.
 * If `FILE` is a **directory**, it:
 
-  * Concatenates all regular text files (non-recursively)
+  * Concatenates all regular text files (non-recursively by default)
   * Optionally filters by extension via `--types=`
   * Prefixes each section with its full path
   * Sends the combined output to your clipboard
@@ -309,7 +350,7 @@ fork or mirror with `XCAT_UPDATE_BASE` — a URL to a directory serving `xcat` a
 Bump `VERSION` in `xcat`, commit, then push a matching tag:
 
 ```bash
-git tag v1.2.0 && git push origin v1.2.0
+git tag v1.3.0 && git push origin v1.3.0
 ```
 
 The `Release` workflow runs the tests, checks the tag matches `VERSION`, and
